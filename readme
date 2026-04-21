@@ -1,0 +1,333 @@
+# Debugging & Full Step-by-Step Guide: Deploy & Test ML Model Endpoint on Azure ML
+
+## 🔴 Root Cause of Your Error
+
+```
+SubscriptionNotRegistered: Resource provider [N/A] isn't registered with Subscription
+```
+
+This means the **`Microsoft.MachineLearningServices`** resource provider is not registered in your Azure subscription. This must be fixed **before** creating any endpoint.
+
+---
+
+## ✅ STEP 1: Register the Resource Provider (Fix the Error)
+
+### On Azure Portal (No code needed):
+
+1. Go to **portal.azure.com**
+2. Search → **"Subscriptions"** → click your subscription
+3. Left sidebar → **"Resource providers"**
+4. Search for **`Microsoft.MachineLearningServices`**
+5. Click it → click **"Register"** button
+6. Also register: **`Microsoft.ContainerRegistry`** and **`Microsoft.Compute`**
+7. Wait 2–3 minutes until status shows **"Registered"**
+
+---
+
+## ✅ STEP 2: Verify Your Setup — Run This Cell First
+
+In your Azure ML Notebook, create a new cell and run:
+
+```python
+# Cell 1 — Verify connection
+from azure.ai.ml import MLClient
+from azure.identity import DefaultAzureCredential
+
+ml_client = MLClient.from_config(credential=DefaultAzureCredential())
+
+print("Subscription ID:", ml_client.subscription_id)
+print("Resource Group:", ml_client.resource_group_name)
+print("Workspace:", ml_client.workspace_name)
+```
+
+Make sure all three values print correctly before proceeding.
+
+---
+
+## ✅ STEP 3: Train & Save the Model
+
+```python
+# Cell 2 — Train and save model
+import pandas as pd
+from sklearn.linear_model import LinearRegression
+from sklearn.model_selection import train_test_split
+from sklearn.metrics import r2_score
+import joblib
+import os
+
+# Data
+data = {
+    'hours_study': [2,6,0,4,1,3,6,5,4,5,4,6,8,0,6,5],
+    'attendance':  [60,40,13,65,45,24,70,50,35,75,55,46,80,65,70,60],
+    'marks':       [40,80,20,75,35,50,85,65,45,90,60,72,95,25,82,70]
+}
+df = pd.DataFrame(data)
+
+X = df[['hours_study', 'attendance']]
+y = df['marks']
+
+X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=42)
+
+model = LinearRegression()
+model.fit(X_train, y_train)
+
+r2 = r2_score(y_test, model.predict(X_test))
+print(f"R2 Score: {r2:.2f}")
+
+# Save model
+os.makedirs("model", exist_ok=True)
+joblib.dump(model, "model/student_model.pkl")
+print("Model saved to model/student_model.pkl")
+```
+
+---
+
+## ✅ STEP 4: Register the Model in Azure ML
+
+```python
+# Cell 3 — Register model
+from azure.ai.ml.entities import Model
+from azure.ai.ml.constants import AssetTypes
+
+registered_model = ml_client.models.create_or_update(
+    Model(
+        path="model/student_model.pkl",
+        name="student-marks-model",
+        description="Predicts student marks from study hours and attendance",
+        type=AssetTypes.CUSTOM_MODEL
+    )
+)
+
+print(f"Registered model: {registered_model.name}, version: {registered_model.version}")
+```
+
+---
+
+## ✅ STEP 5: Write the Scoring Script
+
+```python
+# Cell 4 — Write score.py
+import os
+os.makedirs("src", exist_ok=True)
+
+score_script = '''
+import json
+import joblib
+import numpy as np
+import os
+
+def init():
+    global model
+    model_path = os.path.join(os.getenv("AZUREML_MODEL_DIR"), "student_model.pkl")
+    model = joblib.load(model_path)
+    print("Model loaded successfully")
+
+def run(raw_data):
+    try:
+        data = json.loads(raw_data)
+        input_data = np.array(data["input"]).reshape(-1, 2)
+        predictions = model.predict(input_data)
+        return {"predictions": predictions.tolist()}
+    except Exception as e:
+        return {"error": str(e)}
+'''
+
+with open("src/score.py", "w") as f:
+    f.write(score_script)
+
+print("score.py written successfully")
+```
+
+---
+
+## ✅ STEP 6: Write the Environment File
+
+```python
+# Cell 5 — Write conda.yml
+conda_yaml = '''name: student-env
+channels:
+  - defaults
+dependencies:
+  - python=3.10
+  - pip:
+    - scikit-learn==1.3.0
+    - joblib
+    - numpy
+    - azureml-defaults
+'''
+
+with open("conda.yml", "w") as f:
+    f.write(conda_yaml)
+
+print("conda.yml written successfully")
+```
+
+---
+
+## ✅ STEP 7: Create the Endpoint (Fixed)
+
+```python
+# Cell 6 — Create endpoint (use a unique name)
+from azure.ai.ml.entities import ManagedOnlineEndpoint
+import datetime
+
+# Use timestamp to guarantee unique name
+timestamp = datetime.datetime.now().strftime("%m%d%H%M")
+ENDPOINT_NAME = f"student-ep-{timestamp}"
+
+endpoint = ManagedOnlineEndpoint(
+    name=ENDPOINT_NAME,
+    description="Student marks predictor endpoint",
+    auth_mode="key",
+    tags={"project": "student-ml"}
+)
+
+print(f"Creating endpoint: {ENDPOINT_NAME} ...")
+ml_client.online_endpoints.begin_create_or_update(endpoint).result()
+print(f"✅ Endpoint created: {ENDPOINT_NAME}")
+```
+
+> **Important:** Endpoint names must be **globally unique** and **under 32 characters**. The timestamp suffix ensures no conflicts.
+
+---
+
+## ✅ STEP 8: Create the Deployment
+
+```python
+# Cell 7 — Create deployment
+from azure.ai.ml.entities import (
+    ManagedOnlineDeployment,
+    CodeConfiguration,
+    Environment
+)
+
+env = Environment(
+    conda_file="conda.yml",
+    image="mcr.microsoft.com/azureml/openmpi4.1.0-ubuntu20.04:latest"
+)
+
+deployment = ManagedOnlineDeployment(
+    name="student-deployment",
+    endpoint_name=ENDPOINT_NAME,
+    model=registered_model,
+    environment=env,
+    code_configuration=CodeConfiguration(
+        code="src",
+        scoring_script="score.py"
+    ),
+    instance_type="Standard_F2s_v2",   # cheapest option for student subscriptions
+    instance_count=1
+)
+
+print("Creating deployment (this takes 5–10 minutes)...")
+ml_client.online_deployments.begin_create_or_update(deployment).result()
+print("✅ Deployment complete!")
+```
+
+---
+
+## ✅ STEP 9: Set Traffic to 100%
+
+```python
+# Cell 8 — Route all traffic to deployment
+endpoint.traffic = {"student-deployment": 100}
+ml_client.online_endpoints.begin_create_or_update(endpoint).result()
+print("✅ Traffic set to 100%")
+```
+
+---
+
+## ✅ STEP 10: Test the Endpoint
+
+```python
+# Cell 9 — Test the endpoint
+import json
+
+# Test data: [hours_study, attendance]
+test_input = json.dumps({
+    "input": [
+        [5, 70],   # should predict ~high marks
+        [1, 30]    # should predict ~low marks
+    ]
+})
+
+# Save test file
+with open("test_input.json", "w") as f:
+    f.write(test_input)
+
+# Invoke the endpoint
+response = ml_client.online_endpoints.invoke(
+    endpoint_name=ENDPOINT_NAME,
+    deployment_name="student-deployment",
+    request_file="test_input.json"
+)
+
+print("✅ Prediction Results:")
+print(response)
+```
+
+---
+
+## ✅ STEP 11: Check Endpoint Status & Logs (if anything fails)
+
+```python
+# Cell 10 — Check status and logs
+ep = ml_client.online_endpoints.get(ENDPOINT_NAME)
+print("Endpoint state:", ep.provisioning_state)
+
+# Get logs if deployment fails
+logs = ml_client.online_deployments.get_logs(
+    name="student-deployment",
+    endpoint_name=ENDPOINT_NAME,
+    lines=50
+)
+print(logs)
+```
+
+---
+
+## ✅ STEP 12: Cleanup (to avoid billing)
+
+```python
+# Cell 11 — Delete endpoint when done
+ml_client.online_endpoints.begin_delete(name=ENDPOINT_NAME).result()
+print("🗑️ Endpoint deleted — no more charges")
+```
+
+---
+
+## 🗺️ Summary Flow
+
+```
+Register Resource Provider (portal)
+        ↓
+  Verify ML Client
+        ↓
+  Train & Save Model
+        ↓
+  Register Model in AzureML
+        ↓
+  Write score.py + conda.yml
+        ↓
+  Create Endpoint (unique name)
+        ↓
+  Create Deployment
+        ↓
+  Set Traffic 100%
+        ↓
+  Test → Get Predictions
+        ↓
+  Delete Endpoint (save credits)
+```
+
+---
+
+## ⚠️ Common Pitfalls for Student Subscriptions
+
+| Issue | Fix |
+|---|---|
+| `SubscriptionNotRegistered` | Register resource providers in portal |
+| `QuotaExceeded` | Use `Standard_F2s_v2` (lowest quota usage) |
+| Endpoint name conflict | Add timestamp to name |
+| Deployment timeout | Normal — wait up to 10 min |
+| `score.py` model path error | Always use `AZUREML_MODEL_DIR` env variable |
